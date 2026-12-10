@@ -1,15 +1,15 @@
 """
-ComfyUI Higgsfield Direct — Multi-model image & video generation via Higgsfield API.
+ComfyUI Higgsfield Direct - Multi-model image & video generation via Higgsfield API.
 
-Unified access to 100+ generative models (Soul 2.0, Seedream, FLUX, Kling, etc.)
-through a single node. Uses your own Higgsfield API key.
+Direct access to curated Higgsfield generative models (Soul 2.0, Seedream 4, Reve,
+Kling 2.1, Seedance, DOP) using your own Higgsfield API key.
 
 Features:
   - Text-to-image generation with multiple models
   - Image-to-image editing (Seedream edit)
   - Image-to-video generation (Kling, Seedance, DOP) with native ComfyUI VIDEO output
   - Reference image upload (Soul ID character consistency)
-  - Real USD cost awareness
+  - Direct API billing via your own Higgsfield account (no middleman markup)
   - cache_key output for Hash Vault compatibility
 """
 
@@ -18,8 +18,10 @@ import io
 import time
 import json
 import hashlib
+import inspect
+import tempfile
 import threading
-import traceback
+from contextlib import contextmanager
 
 import numpy as np
 import torch
@@ -32,19 +34,24 @@ except ImportError:
 
 try:
     import higgsfield_client
-    from higgsfield_client import Queued, InProgress, Completed, Failed, NSFW, Cancelled
     HAS_HF = True
 except ImportError:
+    higgsfield_client = None
     HAS_HF = False
 
-# Native ComfyUI VIDEO type. Present on any build with comfy_api (mid-2025 onward).
-# Older builds fall back to the URL-only output.
+# Native ComfyUI VIDEO type. Prefer comfy_api.latest.InputImpl.VideoFromFile,
+# falling back to comfy_api.input_impl.VideoFromFile on older builds.
 try:
-    from comfy_api.input_impl import VideoFromFile
+    from comfy_api.latest import InputImpl as _ComfyInputImpl
+    VideoFromFile = _ComfyInputImpl.VideoFromFile
     HAS_VIDEO_TYPE = True
-except ImportError:
-    VideoFromFile = None
-    HAS_VIDEO_TYPE = False
+except (ImportError, AttributeError):
+    try:
+        from comfy_api.input_impl import VideoFromFile
+        HAS_VIDEO_TYPE = True
+    except ImportError:
+        VideoFromFile = None
+        HAS_VIDEO_TYPE = False
 
 # ---------------------------------------------------------------------------
 # CONSTANTS
@@ -78,6 +85,13 @@ RESOLUTIONS = ["1K", "2K", "4K"]
 
 VIDEO_DURATIONS = ["5", "10", "15"]
 
+ALLOWED_VIDEO_EXTENSIONS = {"mp4", "webm", "mov"}
+
+DEFAULT_IMAGE_TIMEOUT = 300.0
+DEFAULT_VIDEO_TIMEOUT = 600.0
+
+_ENV_CREDENTIAL_LOCK = threading.Lock()
+
 # ---------------------------------------------------------------------------
 # API KEY RESOLUTION
 # ---------------------------------------------------------------------------
@@ -90,11 +104,11 @@ def _resolve_api_key(api_key_input="", api_secret_input=""):
       2. Environment variables (HF_KEY or HF_API_KEY + HF_API_SECRET)
       3. higgsfield_api_key.txt file in ComfyUI root
     """
-    # Direct input — combined format
+    # Direct input - combined format
     if api_key_input and ":" in api_key_input:
         return api_key_input.strip()
 
-    # Direct input — separate fields
+    # Direct input - separate fields
     if api_key_input and api_secret_input:
         return f"{api_key_input.strip()}:{api_secret_input.strip()}"
 
@@ -109,13 +123,15 @@ def _resolve_api_key(api_key_input="", api_secret_input=""):
         return f"{env_key}:{env_secret}"
 
     # File-based key
-    if folder_paths:
-        root = os.path.dirname(folder_paths.get_output_directory())
+    if folder_paths is not None:
+        root = getattr(folder_paths, "base_path", None) or os.path.dirname(
+            folder_paths.get_output_directory()
+        )
     else:
         root = os.path.dirname(__file__)
     key_file = os.path.join(root, "higgsfield_api_key.txt")
     if os.path.exists(key_file):
-        with open(key_file, "r") as f:
+        with open(key_file, "r", encoding="utf-8") as f:
             file_key = f.read().strip()
         if file_key:
             return file_key
@@ -130,11 +146,6 @@ def _resolve_api_key(api_key_input="", api_secret_input=""):
     )
 
 
-def _set_credentials(credential_key):
-    """Set the SDK's credentials via environment variable."""
-    os.environ["HF_KEY"] = credential_key
-
-
 def _check_sdk():
     if not HAS_HF:
         raise ImportError(
@@ -143,17 +154,97 @@ def _check_sdk():
         )
 
 
+def _validate_prompt(prompt):
+    """Ensure prompt is a non-empty string before making paid API calls."""
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("[Higgsfield Direct] Prompt cannot be empty.")
+    return prompt.strip()
+
+
+@contextmanager
+def _higgsfield_session(credential_key, timeout=None):
+    """Yield a scoped Higgsfield client without permanently mutating os.environ.
+
+    Prefers an explicit higgsfield_client.SyncClient(api_key=...) instance when
+    available. Falls back to locking and restoring os.environ["HF_KEY"] if the
+    installed SDK only supports module-level functions.
+    """
+    sync_client_cls = getattr(higgsfield_client, "SyncClient", None)
+    if sync_client_cls is not None:
+        try:
+            sig = inspect.signature(sync_client_cls.__init__)
+            params = sig.parameters
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            if "api_key" in params or accepts_var_kw:
+                kwargs = {"api_key": credential_key}
+                if timeout is not None and ("timeout" in params or accepts_var_kw):
+                    kwargs["timeout"] = timeout
+                client = sync_client_cls(**kwargs)
+                if hasattr(client, "subscribe") and hasattr(client, "upload_image"):
+                    yield client
+                    return
+        except Exception:
+            pass
+
+    with _ENV_CREDENTIAL_LOCK:
+        previous_key = os.environ.get("HF_KEY")
+        os.environ["HF_KEY"] = credential_key
+        try:
+            yield higgsfield_client
+        finally:
+            if previous_key is None:
+                os.environ.pop("HF_KEY", None)
+            else:
+                os.environ["HF_KEY"] = previous_key
+
+
+def _subscribe_with_timeout(client, model, arguments, timeout_seconds=DEFAULT_IMAGE_TIMEOUT):
+    """Run client.subscribe with a wall-clock polling guard and SDK timeout when supported."""
+    t_start = time.monotonic()
+
+    def _on_queue_update(status):
+        print(f"[Higgsfield Direct] Status: {type(status).__name__}")
+        if timeout_seconds and (time.monotonic() - t_start) > timeout_seconds:
+            raise TimeoutError(
+                f"Timed out after {int(timeout_seconds)}s waiting for {model}"
+            )
+
+    kwargs = {
+        "arguments": arguments,
+        "on_queue_update": _on_queue_update,
+    }
+    try:
+        sig = inspect.signature(client.subscribe)
+        if "timeout" in sig.parameters:
+            kwargs["timeout"] = timeout_seconds
+    except (TypeError, ValueError):
+        pass
+
+    return client.subscribe(model, **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # IMAGE UTILITIES
 # ---------------------------------------------------------------------------
 
 def _tensor_to_pil(image_tensor):
-    """Convert ComfyUI image tensor (B,H,W,C float32 0-1) to PIL Image."""
+    """Convert ComfyUI image tensor ((B,H,W,C) or (H,W,C) float32 0-1) to RGB PIL Image."""
     if image_tensor is None:
         return None
-    img = image_tensor[0]  # first in batch
-    img_np = (img.cpu().numpy() * 255).clip(0, 255).astype(np.uint8)
-    return Image.fromarray(img_np)
+    if image_tensor.ndim == 4:
+        img = image_tensor[0]  # first in batch
+    elif image_tensor.ndim == 3:
+        img = image_tensor
+    else:
+        raise ValueError(
+            f"[Higgsfield Direct] Expected 3D or 4D image tensor, got shape {tuple(image_tensor.shape)}"
+        )
+    img_np = (img.detach().cpu().float().numpy() * 255.0).clip(0, 255).astype(np.uint8)
+    if img_np.ndim == 3 and img_np.shape[-1] == 1:
+        img_np = img_np.squeeze(-1)
+    return Image.fromarray(img_np).convert("RGB")
 
 
 def _pil_to_tensor(pil_image):
@@ -162,17 +253,39 @@ def _pil_to_tensor(pil_image):
     return torch.from_numpy(img_np).unsqueeze(0)
 
 
+def _hash_image_tensor(image_tensor):
+    """Return a deterministic SHA-256 hex digest of an image tensor's shape, dtype, and bytes."""
+    if image_tensor is None:
+        return ""
+    t = image_tensor.detach().contiguous().cpu()
+    h = hashlib.sha256()
+    h.update(f"{t.dtype}:{list(t.shape)}:".encode("utf-8"))
+    try:
+        h.update(t.numpy().tobytes())
+    except Exception:
+        h.update(bytes(t.untyped_storage()))
+    return h.hexdigest()[:16]
+
+
 def _download_image(url):
     """Download image from URL and return as PIL Image."""
+    if not url:
+        raise RuntimeError("[Higgsfield Direct] Cannot download image: URL is empty.")
     import httpx
-    response = httpx.get(url, follow_redirects=True, timeout=60.0)
-    response.raise_for_status()
-    return Image.open(io.BytesIO(response.content))
+    try:
+        response = httpx.get(url, follow_redirects=True, timeout=60.0)
+        response.raise_for_status()
+        return Image.open(io.BytesIO(response.content))
+    except Exception as e:
+        raise RuntimeError(f"[Higgsfield Direct] Failed to download image: {e}") from e
 
 
-def _upload_image(pil_image):
+def _upload_image(client, pil_image):
     """Upload a PIL image to Higgsfield and return the URL."""
-    return higgsfield_client.upload_image(pil_image, format='jpeg')
+    try:
+        return client.upload_image(pil_image.convert("RGB"), format="jpeg")
+    except Exception as e:
+        raise RuntimeError(f"[Higgsfield Direct] Failed to upload image: {e}") from e
 
 
 def _download_video(url, dest_path):
@@ -190,21 +303,41 @@ def _download_video(url, dest_path):
     return dest_path
 
 
-def _video_output_path(prefix="higgsfield_i2v", ext="mp4"):
-    """Build a timestamped path inside the ComfyUI output directory."""
-    if folder_paths is None:
-        output_dir = os.path.dirname(__file__)
+def _higgsfield_output_dir():
+    """Return the output/higgsfield directory (or temp fallback outside ComfyUI)."""
+    if folder_paths is not None:
+        output_dir = os.path.join(folder_paths.get_output_directory(), "higgsfield")
     else:
-        output_dir = folder_paths.get_output_directory()
+        output_dir = os.path.join(tempfile.gettempdir(), "higgsfield")
+    os.makedirs(output_dir, exist_ok=True)
+    return output_dir
+
+
+def _video_output_path(prefix="higgsfield_i2v", ext="mp4", auto_save=True):
+    """Build a timestamped video path in ComfyUI output/higgsfield/ or temp."""
+    safe_ext = (ext or "").lstrip(".").lower()
+    if safe_ext not in ALLOWED_VIDEO_EXTENSIONS:
+        safe_ext = "mp4"
+
+    if auto_save:
+        output_dir = _higgsfield_output_dir()
+    elif folder_paths is not None:
+        output_dir = folder_paths.get_temp_directory()
+        os.makedirs(output_dir, exist_ok=True)
+    else:
+        output_dir = os.path.join(tempfile.gettempdir(), "higgsfield")
+        os.makedirs(output_dir, exist_ok=True)
+
     timestamp = int(time.time() * 1000)
-    return os.path.join(output_dir, f"{prefix}_{timestamp}.{ext}")
+    return os.path.join(output_dir, f"{prefix}_{timestamp}.{safe_ext}")
 
 
 def _save_image(pil_image, prefix="higgsfield"):
-    """Save image to ComfyUI output directory."""
+    """Save image to ComfyUI output/higgsfield/ directory."""
     if folder_paths is None:
         return None
-    output_dir = folder_paths.get_output_directory()
+    output_dir = os.path.join(folder_paths.get_output_directory(), "higgsfield")
+    os.makedirs(output_dir, exist_ok=True)
     timestamp = int(time.time() * 1000)
     filename = f"{prefix}_{timestamp}.png"
     filepath = os.path.join(output_dir, filename)
@@ -257,9 +390,9 @@ class HiggsFieldTextToImage:
 
     def generate(self, prompt, model, aspect_ratio, resolution,
                  api_key="", reference_image=None, auto_save=True):
+        prompt = _validate_prompt(prompt)
         _check_sdk()
         credential_key = _resolve_api_key(api_key)
-        _set_credentials(credential_key)
 
         t_start = time.time()
 
@@ -269,38 +402,41 @@ class HiggsFieldTextToImage:
             "resolution": resolution,
         }
 
-        # Upload reference image if provided (Soul ID / style reference)
-        if reference_image is not None:
-            ref_pil = _tensor_to_pil(reference_image)
-            ref_url = _upload_image(ref_pil)
-            arguments["image_url"] = ref_url
-            print(f"[Higgsfield] Uploaded reference image: {ref_url[:80]}...")
-
         model_name = TEXT_TO_IMAGE_MODELS.get(model, model)
-        print(f"[Higgsfield] Generating with {model_name}...")
-        print(f"[Higgsfield] Prompt: {prompt[:100]}...")
 
-        try:
-            result = higgsfield_client.subscribe(
-                model,
-                arguments=arguments,
-                on_queue_update=lambda s: print(f"[Higgsfield] Status: {type(s).__name__}"),
-            )
-        except Exception as e:
-            raise RuntimeError(f"[Higgsfield] Generation failed: {e}")
+        with _higgsfield_session(credential_key, timeout=DEFAULT_IMAGE_TIMEOUT) as client:
+            # Upload reference image if provided (Soul ID / style reference)
+            if reference_image is not None:
+                ref_pil = _tensor_to_pil(reference_image)
+                ref_url = _upload_image(client, ref_pil)
+                arguments["image_url"] = ref_url
+                print(f"[Higgsfield Direct] Uploaded reference image: {ref_url[:80]}...")
+
+            print(f"[Higgsfield Direct] Generating with {model_name}...")
+            print(f"[Higgsfield Direct] Prompt: {prompt[:100]}...")
+
+            try:
+                result = _subscribe_with_timeout(
+                    client,
+                    model,
+                    arguments=arguments,
+                    timeout_seconds=DEFAULT_IMAGE_TIMEOUT,
+                )
+            except Exception as e:
+                raise RuntimeError(f"[Higgsfield Direct] Generation failed: {e}") from e
 
         elapsed = time.time() - t_start
 
         # Extract image from result
-        images = result.get("images", [])
+        images = result.get("images", []) if isinstance(result, dict) else []
         if not images:
             raise RuntimeError(
-                f"[Higgsfield] No images returned. Response: {json.dumps(result, indent=2)[:500]}"
+                f"[Higgsfield Direct] No images returned. Response: {json.dumps(result, indent=2, default=str)[:500]}"
             )
 
-        image_url = images[0].get("url", "")
+        image_url = images[0].get("url", "") if isinstance(images[0], dict) else ""
         if not image_url:
-            raise RuntimeError("[Higgsfield] Image URL missing from response.")
+            raise RuntimeError("[Higgsfield Direct] Image URL missing from response.")
 
         pil_image = _download_image(image_url)
 
@@ -309,10 +445,14 @@ class HiggsFieldTextToImage:
         if auto_save:
             saved_path = _save_image(pil_image, prefix="higgsfield_t2i")
 
-        # Cache key for Hash Vault
-        cache_key = _make_cache_key(model, prompt,
-                                     aspect_ratio=aspect_ratio,
-                                     resolution=resolution)
+        # Cache key for Hash Vault (include reference_image hash when provided)
+        cache_kwargs = {
+            "aspect_ratio": aspect_ratio,
+            "resolution": resolution,
+        }
+        if reference_image is not None:
+            cache_kwargs["reference_image_hash"] = _hash_image_tensor(reference_image)
+        cache_key = _make_cache_key(model, prompt, **cache_kwargs)
 
         # Info string
         info_parts = [
@@ -324,7 +464,7 @@ class HiggsFieldTextToImage:
         if saved_path:
             info_parts.append(f"Saved: {os.path.basename(saved_path)}")
         info = " | ".join(info_parts)
-        print(f"[Higgsfield] Done — {info}")
+        print(f"[Higgsfield Direct] Done - {info}")
 
         tensor = _pil_to_tensor(pil_image)
         return (tensor, cache_key, info,)
@@ -365,51 +505,61 @@ class HiggsFieldImageEdit:
     CATEGORY = CATEGORY
 
     def edit(self, image, prompt, model, api_key="", auto_save=True):
+        prompt = _validate_prompt(prompt)
         _check_sdk()
         credential_key = _resolve_api_key(api_key)
-        _set_credentials(credential_key)
 
         t_start = time.time()
 
-        # Upload source image
         pil_image = _tensor_to_pil(image)
-        image_url = _upload_image(pil_image)
-        print(f"[Higgsfield] Uploaded source image for editing")
-
         model_name = IMAGE_EDIT_MODELS.get(model, model)
-        print(f"[Higgsfield] Editing with {model_name}...")
-        print(f"[Higgsfield] Edit prompt: {prompt[:100]}...")
 
-        arguments = {
-            "prompt": prompt,
-            "image_url": image_url,
-        }
+        with _higgsfield_session(credential_key, timeout=DEFAULT_IMAGE_TIMEOUT) as client:
+            image_url = _upload_image(client, pil_image)
+            print("[Higgsfield Direct] Uploaded source image for editing")
 
-        try:
-            result = higgsfield_client.subscribe(
-                model,
-                arguments=arguments,
-                on_queue_update=lambda s: print(f"[Higgsfield] Status: {type(s).__name__}"),
-            )
-        except Exception as e:
-            raise RuntimeError(f"[Higgsfield] Edit failed: {e}")
+            print(f"[Higgsfield Direct] Editing with {model_name}...")
+            print(f"[Higgsfield Direct] Edit prompt: {prompt[:100]}...")
+
+            arguments = {
+                "prompt": prompt,
+                "image_url": image_url,
+            }
+
+            try:
+                result = _subscribe_with_timeout(
+                    client,
+                    model,
+                    arguments=arguments,
+                    timeout_seconds=DEFAULT_IMAGE_TIMEOUT,
+                )
+            except Exception as e:
+                raise RuntimeError(f"[Higgsfield Direct] Edit failed: {e}") from e
 
         elapsed = time.time() - t_start
 
-        images = result.get("images", [])
+        images = result.get("images", []) if isinstance(result, dict) else []
         if not images:
             raise RuntimeError(
-                f"[Higgsfield] No images returned. Response: {json.dumps(result, indent=2)[:500]}"
+                f"[Higgsfield Direct] No images returned. Response: {json.dumps(result, indent=2, default=str)[:500]}"
             )
 
-        result_url = images[0].get("url", "")
+        result_url = images[0].get("url", "") if isinstance(images[0], dict) else ""
+        if not result_url:
+            raise RuntimeError("[Higgsfield Direct] Edited image URL missing from response.")
+
         result_pil = _download_image(result_url)
 
         saved_path = None
         if auto_save:
             saved_path = _save_image(result_pil, prefix="higgsfield_edit")
 
-        cache_key = _make_cache_key(model, prompt, source="edit")
+        cache_key = _make_cache_key(
+            model,
+            prompt,
+            source="edit",
+            image_hash=_hash_image_tensor(image),
+        )
 
         info_parts = [
             f"Model: {model_name}",
@@ -418,7 +568,7 @@ class HiggsFieldImageEdit:
         if saved_path:
             info_parts.append(f"Saved: {os.path.basename(saved_path)}")
         info = " | ".join(info_parts)
-        print(f"[Higgsfield] Edit done — {info}")
+        print(f"[Higgsfield Direct] Edit done - {info}")
 
         tensor = _pil_to_tensor(result_pil)
         return (tensor, cache_key, info,)
@@ -462,80 +612,86 @@ class HiggsFieldImageToVideo:
     OUTPUT_NODE = True
 
     def generate_video(self, image, prompt, model, duration, api_key="", auto_save=True):
+        prompt = _validate_prompt(prompt)
         _check_sdk()
         credential_key = _resolve_api_key(api_key)
-        _set_credentials(credential_key)
 
         t_start = time.time()
 
-        # Upload source image
         pil_image = _tensor_to_pil(image)
-        image_url = _upload_image(pil_image)
-        print(f"[Higgsfield] Uploaded source image for video generation")
-
         model_name = IMAGE_TO_VIDEO_MODELS.get(model, model)
-        print(f"[Higgsfield] Generating video with {model_name}...")
-        print(f"[Higgsfield] Motion prompt: {prompt[:100]}...")
 
-        arguments = {
-            "prompt": prompt,
-            "image_url": image_url,
-            "duration": int(duration),
-        }
+        with _higgsfield_session(credential_key, timeout=DEFAULT_VIDEO_TIMEOUT) as client:
+            image_url = _upload_image(client, pil_image)
+            print("[Higgsfield Direct] Uploaded source image for video generation")
 
-        try:
-            result = higgsfield_client.subscribe(
-                model,
-                arguments=arguments,
-                on_queue_update=lambda s: print(f"[Higgsfield] Status: {type(s).__name__}"),
-            )
-        except Exception as e:
-            raise RuntimeError(f"[Higgsfield] Video generation failed: {e}")
+            print(f"[Higgsfield Direct] Generating video with {model_name}...")
+            print(f"[Higgsfield Direct] Motion prompt: {prompt[:100]}...")
+
+            arguments = {
+                "prompt": prompt,
+                "image_url": image_url,
+                "duration": int(duration),
+            }
+
+            try:
+                result = _subscribe_with_timeout(
+                    client,
+                    model,
+                    arguments=arguments,
+                    timeout_seconds=DEFAULT_VIDEO_TIMEOUT,
+                )
+            except Exception as e:
+                raise RuntimeError(f"[Higgsfield Direct] Video generation failed: {e}") from e
 
         elapsed = time.time() - t_start
 
         # Extract video URL
-        video_url = result.get("video", {}).get("url", "")
-        if not video_url:
-            # Some models return differently
-            videos = result.get("videos", [])
-            if videos:
-                video_url = videos[0].get("url", "")
+        video_url = ""
+        if isinstance(result, dict):
+            video_entry = result.get("video")
+            if isinstance(video_entry, dict):
+                video_url = video_entry.get("url", "")
+            if not video_url:
+                videos = result.get("videos", [])
+                if videos and isinstance(videos[0], dict):
+                    video_url = videos[0].get("url", "")
 
         if not video_url:
             raise RuntimeError(
-                f"[Higgsfield] No video URL returned. Response: {json.dumps(result, indent=2)[:500]}"
+                f"[Higgsfield Direct] No video URL returned. Response: {json.dumps(result, indent=2, default=str)[:500]}"
             )
 
-        cache_key = _make_cache_key(model, prompt, duration=duration)
+        cache_key = _make_cache_key(
+            model,
+            prompt,
+            duration=duration,
+            image_hash=_hash_image_tensor(image),
+        )
 
         # The remote URL expires (Higgsfield keeps files a minimum of 7 days), so pull the
         # bytes down before handing anything back. auto_save decides whether the file lands
-        # in output/ (kept) or temp/ (cleared with the session).
-        ext = os.path.splitext(video_url.split("?")[0])[1].lstrip(".") or "mp4"
-        local_path = _video_output_path(prefix="higgsfield_i2v", ext=ext)
-        if not auto_save and folder_paths is not None:
-            local_path = os.path.join(
-                folder_paths.get_temp_directory(), os.path.basename(local_path)
-            )
-            os.makedirs(os.path.dirname(local_path), exist_ok=True)
+        # in output/higgsfield/ (kept) or temp/ (cleared with the session).
+        raw_ext = os.path.splitext(video_url.split("?")[0])[1].lstrip(".").lower()
+        ext = raw_ext if raw_ext in ALLOWED_VIDEO_EXTENSIONS else "mp4"
+        local_path = _video_output_path(prefix="higgsfield_i2v", ext=ext, auto_save=auto_save)
 
         video_obj = None
         try:
             _download_video(video_url, local_path)
             size_mb = os.path.getsize(local_path) / (1024 * 1024)
-            print(f"[Higgsfield] Downloaded video ({size_mb:.1f} MB): {local_path}")
+            print(f"[Higgsfield Direct] Downloaded video ({size_mb:.1f} MB): {local_path}")
             if HAS_VIDEO_TYPE:
                 video_obj = VideoFromFile(local_path)
             else:
                 print(
-                    "[Higgsfield] comfy_api VIDEO type unavailable on this ComfyUI build — "
+                    "[Higgsfield Direct] comfy_api VIDEO type unavailable on this ComfyUI build - "
                     "the video output slot will be empty. The file on disk is still valid."
                 )
         except Exception as e:
             # A download failure must not throw away a generation that was already paid for.
-            print(f"[Higgsfield] WARNING: could not download the video ({e}).")
-            print(f"[Higgsfield] The URL below is still live, but expires in ~7 days.")
+            print(f"[Higgsfield Direct] WARNING: could not download the video ({e}).")
+            print("[Higgsfield Direct] The URL below is still live, but expires in ~7 days.")
             local_path = None
 
         info_parts = [
@@ -546,14 +702,14 @@ class HiggsFieldImageToVideo:
         if local_path:
             info_parts.append(f"Saved: {os.path.basename(local_path)}")
         info = " | ".join(info_parts)
-        print(f"[Higgsfield] Video done — {info}")
-        print(f"[Higgsfield] Video URL: {video_url}")
+        print(f"[Higgsfield Direct] Video done - {info}")
+        print(f"[Higgsfield Direct] Video URL: {video_url}")
 
         return (video_url, cache_key, info, video_obj,)
 
 
 # ---------------------------------------------------------------------------
-# NODE: Model Explorer (utility — lists available models)
+# NODE: Model Explorer (utility - lists available models)
 # ---------------------------------------------------------------------------
 
 class HiggsFieldModelInfo:
